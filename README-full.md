@@ -1,6 +1,6 @@
 # Plex Watch History Sync for Windows
 
-Launch `PlexWatchSync.exe` to open version **1.0.1** of the desktop app. Keep the `.dll`, `.deps.json`, and `.runtimeconfig.json` files in the same folder as the executable. The ZIP bundle includes everything needed by the app.
+Launch `PlexWatchSync.exe` to open version **1.0.2** of the desktop app. Keep the `.dll`, `.deps.json`, and `.runtimeconfig.json` files in the same folder as the executable. The ZIP bundle includes everything needed by the app.
 
 Use the gear button to open connection settings. **Save & test connections** tests Plex, Trakt, and Letterboxd access; each service shows red on failure and green on success. The **Help** button has service-specific credential instructions. Preview changes, review them, then apply the changes shown. A confirmation appears before updates are sent.
 
@@ -39,6 +39,7 @@ The app saves credentials encrypted with Windows Data Protection for the current
 ## Privacy and files
 
 Credentials are encrypted for the current Windows user. Do not share tokens or screenshots containing tokens. `plex_watch_sync.py` is the earlier command-line version.
+
 
 
 
