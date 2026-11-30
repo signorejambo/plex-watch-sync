@@ -1,0 +1,778 @@
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Collections.Concurrent;
+using System.Windows.Forms;
+
+namespace PlexWatchSync;
+
+internal static class Program
+{
+    [STAThread]
+    static void Main()
+    {
+        ApplicationConfiguration.Initialize();
+        Application.Run(new MainForm());
+    }
+}
+
+internal sealed class WatchRecord
+{
+    public string Key { get; set; } = "";
+    public string RatingKey { get; set; } = "";
+    public string Type { get; set; } = "";
+    public string Title { get; set; } = "";
+    public long ViewedAt { get; set; }
+    public string? Guid { get; set; }
+    public string? GrandparentGuid { get; set; }
+    public string? GrandparentRatingKey { get; set; }
+    public string? GrandparentTitle { get; set; }
+    public int? Season { get; set; }
+    public int? Episode { get; set; }
+    public List<string> Guids { get; set; } = new();
+    public List<string> GrandparentGuids { get; set; } = new();
+    public Dictionary<string, string> Ids => ParseIds(Guids.Append(Guid ?? ""));
+    public Dictionary<string, string> ShowIds => ParseIds(GrandparentGuids.Append(GrandparentGuid ?? ""));
+    public string DateText => DateTimeOffset.FromUnixTimeSeconds(ViewedAt).ToLocalTime().ToString("g");
+    public string Detail => Type == "episode"
+        ? $"{GrandparentTitle} — S{Season:00}E{Episode:00}: {Title}"
+        : Title;
+
+    static Dictionary<string, string> ParseIds(IEnumerable<string> values)
+    {
+        var ids = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var value in values)
+        {
+            var match = Regex.Match(value, @"(?:^|[./:])(tmdb|imdb|tvdb)://?([^/?#]+)", RegexOptions.IgnoreCase);
+            if (!match.Success) continue;
+            var type = match.Groups[1].Value.ToLowerInvariant();
+            var id = match.Groups[2].Value;
+            if (type == "imdb" && !id.StartsWith("tt", StringComparison.OrdinalIgnoreCase)) id = "tt" + id;
+            ids.TryAdd(type, id);
+        }
+        return ids;
+    }
+}
+
+internal sealed class PlexMetadata
+{
+    public string? Guid { get; init; }
+    public List<string> Guids { get; init; } = new();
+    public string? GrandparentGuid { get; init; }
+    public string? GrandparentRatingKey { get; init; }
+    public string? GrandparentTitle { get; init; }
+    public int? Season { get; init; }
+    public int? Episode { get; init; }
+}
+
+internal sealed class SyncState
+{
+    public HashSet<string> trakt_synced { get; set; } = new(StringComparer.Ordinal);
+    public HashSet<string> letterboxd_synced { get; set; } = new(StringComparer.Ordinal);
+}
+
+internal sealed class SavedSettings
+{
+    public string PlexUrl { get; set; } = "http://localhost:32400";
+    public string PlexToken { get; set; } = "";
+    public string PlexAccount { get; set; } = "";
+    public string TraktClient { get; set; } = "";
+    public string TraktRedirect { get; set; } = "http://127.0.0.1:43781/callback";
+    public string TraktToken { get; set; } = "";
+    public string LetterboxdToken { get; set; } = "";
+}
+
+internal static class LocalProtection
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct DataBlob { public int Size; public IntPtr Data; }
+    [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CryptProtectData(ref DataBlob input, string? description, IntPtr entropy, IntPtr reserved, IntPtr prompt, int flags, out DataBlob output);
+    [DllImport("crypt32.dll", SetLastError = true)]
+    static extern bool CryptUnprotectData(ref DataBlob input, IntPtr description, IntPtr entropy, IntPtr reserved, IntPtr prompt, int flags, out DataBlob output);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr LocalFree(IntPtr memory);
+    public static byte[] Protect(byte[] data) => Transform(data, true);
+    public static byte[] Unprotect(byte[] data) => Transform(data, false);
+    static byte[] Transform(byte[] data, bool protect)
+    {
+        var input = new DataBlob { Size = data.Length, Data = Marshal.AllocHGlobal(data.Length) };
+        Marshal.Copy(data, 0, input.Data, data.Length);
+        try
+        {
+            DataBlob output;
+            var ok = protect
+                ? CryptProtectData(ref input, "Plex Watch Sync settings", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 1, out output)
+                : CryptUnprotectData(ref input, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 1, out output);
+            if (!ok) throw new InvalidOperationException("Windows could not protect or read the saved settings.");
+            var result = new byte[output.Size]; Marshal.Copy(output.Data, result, 0, output.Size); LocalFree(output.Data); return result;
+        }
+        finally { Marshal.FreeHGlobal(input.Data); }
+    }
+}
+
+internal sealed class MainForm : Form
+{
+    const string TraktApi = "https://api.trakt.tv";
+    const string LetterboxdApi = "https://api.letterboxd.com/api/v0";
+    readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(45) };
+    readonly TextBox plexUrl = Field("http://localhost:32400");
+    readonly TextBox plexToken = Field();
+    readonly TextBox plexAccount = Field();
+    readonly TextBox traktClient = Field();
+    readonly TextBox traktRedirect = Field("http://127.0.0.1:43781/callback");
+    readonly TextBox traktToken = Field();
+    readonly Button connectTraktButton = new() { Text = "Connect Trakt (PKCE)", AutoSize = true };
+    readonly TextBox letterboxdToken = Field();
+    readonly Panel plexLight = TrafficLight();
+    readonly Panel traktLight = TrafficLight();
+    readonly Panel letterboxdLight = TrafficLight();
+    readonly Label plexResult = new() { Text = "Not checked", AutoSize = true };
+    readonly Label traktResult = new() { Text = "Not checked", AutoSize = true };
+    readonly Label letterboxdResult = new() { Text = "Not checked", AutoSize = true };
+    readonly ListView preview = new();
+    readonly Label status = new();
+    readonly Button previewButton = new() { Text = "Preview changes", AutoSize = true };
+    readonly Button applyButton = new() { Text = "Apply previewed changes", AutoSize = true, Enabled = false };
+    readonly Button saveSettingsButton = new() { Text = "Save & test connections", AutoSize = true };
+    readonly Panel mainPage = new() { Dock = DockStyle.Fill };
+    readonly Panel settingsPage = new() { Dock = DockStyle.Fill, Visible = false };
+    readonly Panel helpPage = new() { Dock = DockStyle.Fill, Visible = false };
+    readonly RichTextBox helpText = new() { Dock = DockStyle.Fill, ReadOnly = true, DetectUrls = true, BorderStyle = BorderStyle.FixedSingle, Font = new Font("Segoe UI", 10) };
+    List<WatchRecord> plan = new();
+    SyncState state = new();
+    readonly string appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PlexWatchSync");
+    string StatePath => Path.Combine(appData, "state.json");
+    string SettingsPath => Path.Combine(appData, "settings.dpapi");
+
+    static TextBox Field(string value = "") => new() { Text = value, Dock = DockStyle.Fill };
+    static Panel TrafficLight() => new() { Size = new Size(18, 18), BackColor = Color.Gray, Margin = new Padding(3, 4, 8, 3) };
+
+    public MainForm()
+    {
+        Text = "Plex Watch History Sync";
+        Width = 1050; Height = 720; MinimumSize = new Size(820, 560);
+        StartPosition = FormStartPosition.CenterScreen;
+        LoadSavedSettings();
+        BuildLayout();
+        previewButton.Click += async (_, _) => await PreviewAsync();
+        applyButton.Click += async (_, _) => await ApplyAsync();
+    }
+
+    void BuildLayout()
+    {
+        Controls.Add(mainPage); Controls.Add(settingsPage); Controls.Add(helpPage);
+        BuildMainPage(); BuildSettingsPage(); BuildHelpPage();
+        ShowPage(mainPage);
+    }
+
+    void BuildMainPage()
+    {
+        var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 1, RowCount = 3 };
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        mainPage.Controls.Add(root);
+        var head = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, RowCount = 1, Padding = new Padding(0, 0, 0, 10) };
+        head.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); head.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); head.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var intro = new Label { Text = "Preview your Plex watch history, then apply the changes you reviewed.", AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 7, 0, 0) };
+        var helpButton = new Button { Text = "Help", AutoSize = true, Margin = new Padding(4) };
+        var settingsButton = new Button { Text = "⚙", AccessibleName = "Settings", AccessibleDescription = "Open connection settings", Font = new Font("Segoe UI Symbol", 12), Size = new Size(42, 32), Margin = new Padding(4) };
+        helpButton.Click += (_, _) => ShowPage(helpPage); settingsButton.Click += (_, _) => ShowPage(settingsPage);
+        head.Controls.Add(intro, 0, 0); head.Controls.Add(helpButton, 1, 0); head.Controls.Add(settingsButton, 2, 0);
+        root.Controls.Add(head, 0, 0);
+
+        preview.View = View.Details; preview.FullRowSelect = true; preview.GridLines = true;
+        preview.Dock = DockStyle.Fill;
+        preview.Columns.Add("Destination", 130); preview.Columns.Add("Title", 490); preview.Columns.Add("Watched", 150); preview.Columns.Add("Match ID", 180);
+        root.Controls.Add(preview, 0, 1);
+
+        var bottom = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, RowCount = 1, Padding = new Padding(0, 10, 0, 0) };
+        bottom.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); bottom.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); bottom.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        status.Text = "Ready. Preview does not change either account."; status.AutoSize = true; status.Anchor = AnchorStyles.Left;
+        bottom.Controls.Add(status, 0, 0); bottom.Controls.Add(previewButton, 1, 0); bottom.Controls.Add(applyButton, 2, 0);
+        root.Controls.Add(bottom, 0, 2);
+    }
+
+    void BuildSettingsPage()
+    {
+        var fields = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, Padding = new Padding(0, 0, 0, 10) };
+        fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 185));
+        fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        AddField(fields, "Plex server URL", plexUrl);
+        AddField(fields, "Plex token", plexToken, true);
+        AddField(fields, "Plex account ID (optional)", plexAccount);
+        AddTraktConnectField(fields);
+        AddField(fields, "Trakt redirect URI", traktRedirect);
+        AddField(fields, "Trakt access token", traktToken, true);
+        AddField(fields, "Letterboxd access token", letterboxdToken, true);
+        var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20), ColumnCount = 1, RowCount = 4 };
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize)); root.RowStyles.Add(new RowStyle(SizeType.AutoSize)); root.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        settingsPage.Controls.Add(root);
+        root.Controls.Add(new Label { Text = "Connection settings", Font = new Font("Segoe UI", 16, FontStyle.Bold), AutoSize = true, Padding = new Padding(0, 0, 0, 14) }, 0, 0);
+        root.Controls.Add(fields, 0, 1);
+        fields.RowStyles.Add(new RowStyle(SizeType.AutoSize)); fields.RowCount++;
+        fields.Controls.Add(new Label { Text = "Saved credentials are encrypted for this Windows account.", AutoSize = true, ForeColor = Color.DimGray, Padding = new Padding(0, 6, 0, 6) }, 0, fields.RowCount - 1);
+        fields.SetColumnSpan(fields.GetControlFromPosition(0, fields.RowCount - 1)!, 2);
+
+        var checks = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, RowCount = 4, Padding = new Padding(0, 8, 0, 12) };
+        checks.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 190)); checks.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 34)); checks.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        checks.Controls.Add(new Label { Text = "Service access test", Font = new Font("Segoe UI", 11, FontStyle.Bold), AutoSize = true, Padding = new Padding(0, 0, 0, 7) }, 0, 0);
+        AddCheckRow(checks, 1, "Plex", plexLight, plexResult); AddCheckRow(checks, 2, "Trakt", traktLight, traktResult); AddCheckRow(checks, 3, "Letterboxd", letterboxdLight, letterboxdResult);
+        root.Controls.Add(checks, 0, 2);
+        var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.RightToLeft };
+        var back = new Button { Text = "Back", AutoSize = true };
+        back.Click += (_, _) => ShowPage(mainPage); saveSettingsButton.Click += async (_, _) => await SaveAndTestAsync();
+        connectTraktButton.Click += async (_, _) => await ConnectTraktPkceAsync();
+        buttons.Controls.Add(back); buttons.Controls.Add(saveSettingsButton); root.Controls.Add(buttons, 0, 3);
+    }
+
+    void AddTraktConnectField(TableLayoutPanel fields)
+    {
+        var row = fields.RowCount++;
+        fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        fields.Controls.Add(new Label { Text = "Trakt client ID", AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 5, 5, 5) }, 0, row);
+        var line = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false, Margin = new Padding(3, 2, 3, 3) };
+        traktClient.Width = 380; traktClient.Dock = DockStyle.None;
+        line.Controls.Add(traktClient); line.Controls.Add(connectTraktButton); fields.Controls.Add(line, 1, row);
+    }
+
+    static void AddCheckRow(TableLayoutPanel panel, int row, string name, Panel light, Label result)
+    {
+        panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        panel.Controls.Add(new Label { Text = name, AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 4, 0, 4) }, 0, row);
+        panel.Controls.Add(light, 1, row); panel.Controls.Add(result, 2, row);
+    }
+
+    void BuildHelpPage()
+    {
+        var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20), ColumnCount = 1, RowCount = 3 };
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize)); root.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        helpPage.Controls.Add(root);
+        root.Controls.Add(new Label { Text = "Help: connection details", Font = new Font("Segoe UI", 16, FontStyle.Bold), AutoSize = true, Padding = new Padding(0, 0, 0, 12) }, 0, 0);
+        helpText.Text =
+            "PLEX SERVER URL AND TOKEN\n" +
+            "Use the local server address, usually http://<server-name-or-IP>:32400. In Plex Web, open a media item, choose Get Info, then View XML. Copy the value after X-Plex-Token= from the XML page address into Plex token. See https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/. Plex may issue temporary tokens, so you might need to get a fresh one if it stops working. Keep it private.\n\n" +
+            "PLEX ACCOUNT ID (OPTIONAL)\n" +
+            "Leave blank for an unfiltered history request. On a shared server, provide the Plex account ID whose viewing history should be synced; otherwise the history may include other users.\n\n" +
+            "TRAKT CLIENT ID AND ACCESS TOKEN\n" +
+            "Create a Development app at https://developer.trakt.tv/apps. Copy its Client ID into Trakt client ID. In the app's redirect URI settings, add exactly http://127.0.0.1:43781/callback and enter the same value in Trakt redirect URI. Then choose Connect Trakt (PKCE). Trakt opens in your browser and the app fills in the access token after you approve it. PKCE needs no client secret (see https://developer.trakt.tv/docs/pkce). Keep this as a Development app for your personal use. Access tokens expire after seven days; reconnect when a token expires.\n\n" +
+            "LETTERBOXD ACCESS TOKEN\n" +
+            "Request third-party API access at https://letterboxd.com/api-beta/access/. After Letterboxd approves your client, complete its Authorization Code OAuth flow with the content:modify scope (see https://api-docs.letterboxd.com/), then paste the user access token into Letterboxd access token. A client secret alone cannot update your account. Letterboxd approval is required.\n\n" +
+            "ABOUT TRAKT\n" +
+            "Plex Watch History Sync uses Trakt but is not endorsed or certified by Trakt.\n\n" +
+            "OPEN THE FULL README\n" +
+            "The README contains links and more detailed setup steps.";
+        helpText.LinkClicked += (_, e) =>
+        {
+            if (Uri.TryCreate(e.LinkText, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https")
+                Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+        };
+        root.Controls.Add(helpText, 0, 1);
+        var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.RightToLeft };
+        var back = new Button { Text = "Back", AutoSize = true };
+        var readme = new Button { Text = "Open full README", AutoSize = true };
+        back.Click += (_, _) => ShowPage(mainPage); readme.Click += (_, _) => OpenReadme();
+        buttons.Controls.Add(back); buttons.Controls.Add(readme); root.Controls.Add(buttons, 0, 2);
+    }
+
+    void ShowPage(Control page)
+    {
+        mainPage.Visible = settingsPage.Visible = helpPage.Visible = false;
+        page.Visible = true; page.BringToFront();
+    }
+
+    void OpenReadme()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "README-plex-watch-sync.md");
+        if (!File.Exists(path))
+        {
+            MessageBox.Show(this, "The README file is not beside the app. Open the app bundle and keep the README with the executable.", "README not found", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+    }
+
+    static void AddField(TableLayoutPanel panel, string label, TextBox box, bool secret = false)
+    {
+        var row = panel.RowCount++;
+        panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        panel.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left, Padding = new Padding(0, 5, 5, 5) }, 0, row);
+        if (secret) box.UseSystemPasswordChar = true;
+        box.Margin = new Padding(3, 2, 3, 3);
+        panel.Controls.Add(box, 1, row);
+    }
+
+    string Value(TextBox field) => field.Text.Trim();
+    void Busy(bool busy, string message)
+    {
+        previewButton.Enabled = !busy; applyButton.Enabled = !busy && applyButton.Tag is true;
+        status.Text = message; UseWaitCursor = busy;
+    }
+    void SetPreviewReady(bool ready)
+    {
+        applyButton.Tag = ready;
+        applyButton.Enabled = ready;
+    }
+    SyncState LoadState()
+    {
+        if (!File.Exists(StatePath)) return new SyncState();
+        try { return JsonSerializer.Deserialize<SyncState>(File.ReadAllText(StatePath)) ?? new SyncState(); }
+        catch { return new SyncState(); }
+    }
+    void SaveState()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(StatePath)!);
+        File.WriteAllText(StatePath, JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    void LoadSavedSettings()
+    {
+        if (!File.Exists(SettingsPath)) return;
+        try
+        {
+            var saved = JsonSerializer.Deserialize<SavedSettings>(LocalProtection.Unprotect(File.ReadAllBytes(SettingsPath)));
+            if (saved == null) return;
+            plexUrl.Text = saved.PlexUrl; plexToken.Text = saved.PlexToken; plexAccount.Text = saved.PlexAccount;
+            traktClient.Text = saved.TraktClient; traktRedirect.Text = saved.TraktRedirect; traktToken.Text = saved.TraktToken; letterboxdToken.Text = saved.LetterboxdToken;
+        }
+        catch { /* Keep fields empty if saved settings cannot be read. */ }
+    }
+
+    async Task SaveAndTestAsync()
+    {
+        try
+        {
+            var saved = new SavedSettings { PlexUrl = Value(plexUrl), PlexToken = Value(plexToken), PlexAccount = Value(plexAccount),
+                TraktClient = Value(traktClient), TraktRedirect = Value(traktRedirect), TraktToken = Value(traktToken), LetterboxdToken = Value(letterboxdToken) };
+            Directory.CreateDirectory(appData);
+            var clear = JsonSerializer.SerializeToUtf8Bytes(saved);
+            File.WriteAllBytes(SettingsPath, LocalProtection.Protect(clear));
+            Array.Clear(clear);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "Settings could not be saved: " + ex.Message, "Save failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
+        SetTestResult(plexLight, plexResult, null, "Checking…");
+        var traktConfigured = Value(traktClient).Length > 0 && Value(traktToken).Length > 0;
+        var letterboxdConfigured = Value(letterboxdToken).Length > 0;
+        SetTestResult(traktLight, traktResult, null, traktConfigured ? "Checking…" : "Not configured (sync skipped)");
+        SetTestResult(letterboxdLight, letterboxdResult, null, letterboxdConfigured ? "Checking…" : "Not configured (sync skipped)");
+        saveSettingsButton.Enabled = false; UseWaitCursor = true;
+        try
+        {
+            var checks = new List<Task<bool>> { TestOneAsync(TestPlexAsync, plexLight, plexResult) };
+            if (traktConfigured) checks.Add(TestOneAsync(TestTraktAsync, traktLight, traktResult));
+            if (letterboxdConfigured) checks.Add(TestOneAsync(TestLetterboxdAsync, letterboxdLight, letterboxdResult));
+            var results = await Task.WhenAll(checks);
+            var skipped = 2 - (traktConfigured ? 1 : 0) - (letterboxdConfigured ? 1 : 0);
+            status.Text = $"Settings saved. {results.Count(result => result)}/{results.Length} configured services connected; {skipped} destination(s) not configured and will be skipped.";
+        }
+        finally { saveSettingsButton.Enabled = true; UseWaitCursor = false; }
+    }
+
+    async Task<bool> TestOneAsync(Func<Task> test, Panel light, Label result)
+    {
+        try { await test(); SetTestResult(light, result, true, "Connected"); return true; }
+        catch (Exception ex) { SetTestResult(light, result, false, FriendlyError(ex)); return false; }
+    }
+
+    static string FriendlyError(Exception ex)
+    {
+        if (ex is HttpRequestException httpError && httpError.StatusCode.HasValue)
+            return $"Failed ({(int)httpError.StatusCode.Value} {httpError.StatusCode.Value})";
+        return "Failed (" + (ex is InvalidOperationException ? ex.Message : "check address, token, or network") + ")";
+    }
+
+    static void SetTestResult(Panel light, Label label, bool? success, string message)
+    {
+        light.BackColor = success switch { true => Color.ForestGreen, false => Color.Firebrick, _ => Color.Gray };
+        label.Text = message;
+    }
+
+    async Task TestPlexAsync()
+    {
+        var url = Value(plexUrl).TrimEnd('/');
+        if (!Uri.TryCreate(url, UriKind.Absolute, out _)) throw new InvalidOperationException("enter a valid Plex URL");
+        if (Value(plexToken).Length == 0) throw new InvalidOperationException("enter a Plex token");
+        var query = "?X-Plex-Container-Start=0&X-Plex-Container-Size=1";
+        if (Value(plexAccount).Length > 0) query += "&accountID=" + Uri.EscapeDataString(Value(plexAccount));
+        using var request = new HttpRequestMessage(HttpMethod.Get, url + "/status/sessions/history/all" + query);
+        request.Headers.TryAddWithoutValidation("X-Plex-Token", Value(plexToken));
+        request.Headers.TryAddWithoutValidation("X-Plex-Client-Identifier", "plex-watch-sync-gui");
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        using var response = await http.SendAsync(request); response.EnsureSuccessStatusCode();
+    }
+
+    async Task TestTraktAsync()
+    {
+        if (Value(traktClient).Length == 0 || Value(traktToken).Length == 0) throw new InvalidOperationException("enter a Trakt client ID and access token");
+        using var request = new HttpRequestMessage(HttpMethod.Get, TraktApi + "/users/settings");
+        request.Headers.TryAddWithoutValidation("trakt-api-version", "2");
+        request.Headers.TryAddWithoutValidation("trakt-api-key", Value(traktClient));
+        request.Headers.UserAgent.ParseAdd("PlexWatchSync/1.0");
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Value(traktToken));
+        using var response = await http.SendAsync(request); response.EnsureSuccessStatusCode();
+    }
+
+    async Task TestLetterboxdAsync()
+    {
+        if (Value(letterboxdToken).Length == 0) throw new InvalidOperationException("enter a Letterboxd access token");
+        using var request = new HttpRequestMessage(HttpMethod.Get, LetterboxdApi + "/members/me");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Value(letterboxdToken));
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        using var response = await http.SendAsync(request); response.EnsureSuccessStatusCode();
+    }
+
+    async Task ConnectTraktPkceAsync()
+    {
+        if (Value(traktClient).Length == 0)
+        {
+            MessageBox.Show(this, "Enter your Trakt Client ID first.", "Trakt Client ID needed", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        connectTraktButton.Enabled = false; UseWaitCursor = true;
+        try
+        {
+            var verifier = Base64Url(RandomNumberGenerator.GetBytes(32));
+            var challenge = Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
+            var stateValue = Base64Url(RandomNumberGenerator.GetBytes(32));
+            using var listener = new TcpListener(IPAddress.Loopback, 43781);
+            listener.Start();
+            const int port = 43781;
+            var redirect = Value(traktRedirect);
+            if (redirect != "http://127.0.0.1:43781/callback")
+                throw new InvalidOperationException("Set the redirect URI to http://127.0.0.1:43781/callback and register that exact URI in your Trakt Development app.");
+            var authorize = "https://auth.trakt.tv/oauth/authorize" +
+                "?response_type=code&client_id=" + Uri.EscapeDataString(Value(traktClient)) +
+                "&redirect_uri=" + Uri.EscapeDataString(redirect) +
+                "&code_challenge=" + Uri.EscapeDataString(challenge) +
+                "&code_challenge_method=S256&state=" + Uri.EscapeDataString(stateValue);
+            Process.Start(new ProcessStartInfo(authorize) { UseShellExecute = true });
+            status.Text = "Waiting for Trakt authorization in your browser…";
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+            using var client = await listener.AcceptTcpClientAsync(timeout.Token);
+            var query = await ReadCallbackAsync(client, port, timeout.Token);
+            if (query.TryGetValue("error", out var error)) throw new InvalidOperationException("Trakt authorization was not completed: " + error);
+            if (!query.TryGetValue("state", out var returnedState) || returnedState != stateValue)
+                throw new InvalidOperationException("The authorization response did not match this sign-in request. Please try again.");
+            if (!query.TryGetValue("code", out var code) || code.Length == 0)
+                throw new InvalidOperationException("Trakt did not return an authorization code. Please try again.");
+
+            var body = new { code, client_id = Value(traktClient), redirect_uri = redirect, grant_type = "authorization_code", code_verifier = verifier };
+            using var tokenRequest = new HttpRequestMessage(HttpMethod.Post, "https://auth.trakt.tv/oauth/token") { Content = JsonContent.Create(body) };
+            tokenRequest.Headers.UserAgent.ParseAdd("PlexWatchSync/1.0");
+            tokenRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            using var response = await http.SendAsync(tokenRequest);
+            var responseText = await response.Content.ReadAsStringAsync();
+            if (!response.IsSuccessStatusCode)
+            {
+                var detail = $"HTTP {(int)response.StatusCode}";
+                try
+                {
+                    using var errorDoc = JsonDocument.Parse(responseText);
+                    var root = errorDoc.RootElement;
+                    var errorName = root.TryGetProperty("error", out var errorValue) ? errorValue.ToString() : "";
+                    var description = root.TryGetProperty("error_description", out var descValue) ? descValue.ToString() : "";
+                    if (errorName.Length > 0) detail += ": " + errorName;
+                    if (description.Length > 0) detail += " — " + description;
+                    if (errorName.Length == 0 && description.Length == 0) detail += ": " + responseText.Trim()[..Math.Min(500, responseText.Trim().Length)];
+                }
+                catch { if (responseText.Trim().Length > 0) detail += ": " + responseText.Trim()[..Math.Min(500, responseText.Trim().Length)]; }
+                throw new InvalidOperationException("Trakt token exchange failed (" + detail + "). Redirect URI sent: " + redirect + ". Check the exact URI registered in your Trakt app.");
+            }
+            using var document = JsonDocument.Parse(responseText);
+            if (!document.RootElement.TryGetProperty("access_token", out var token))
+                throw new InvalidOperationException("Trakt did not return an access token.");
+            traktToken.Text = token.GetString() ?? "";
+            await SaveAndTestAsync();
+        }
+        catch (OperationCanceledException)
+        {
+            MessageBox.Show(this, "The Trakt authorization timed out. Choose Connect Trakt (PKCE) to try again.", "Authorization timed out", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "Trakt authorization failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally { connectTraktButton.Enabled = true; UseWaitCursor = false; }
+    }
+
+    static string Base64Url(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    static async Task<Dictionary<string, string>> ReadCallbackAsync(TcpClient client, int port, CancellationToken cancellationToken)
+    {
+        var stream = client.GetStream();
+        using var request = new MemoryStream();
+        var buffer = new byte[1];
+        while (request.Length < 16384)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(0, 1), cancellationToken);
+            if (read == 0) break;
+            request.WriteByte(buffer[0]);
+            if (request.Length >= 4)
+            {
+                var data = request.GetBuffer(); var n = (int)request.Length;
+                if (data[n - 4] == 13 && data[n - 3] == 10 && data[n - 2] == 13 && data[n - 1] == 10) break;
+            }
+        }
+        var line = Encoding.ASCII.GetString(request.ToArray()).Split("\r\n", StringSplitOptions.None).FirstOrDefault() ?? "";
+        var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var queryValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (parts.Length >= 2 && Uri.TryCreate($"http://127.0.0.1:{port}" + parts[1], UriKind.Absolute, out var uri))
+            foreach (var pair in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var keyValue = pair.Split('=', 2);
+                queryValues[Uri.UnescapeDataString(keyValue[0].Replace('+', ' '))] = keyValue.Length > 1 ? Uri.UnescapeDataString(keyValue[1].Replace('+', ' ')) : "";
+            }
+        var html = "<html><body><h2>Trakt authorization received</h2><p>Return to Plex Watch History Sync while it finishes connecting.</p></body></html>";
+        var bytes = Encoding.UTF8.GetBytes(html);
+        var header = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n");
+        await stream.WriteAsync(header, cancellationToken); await stream.WriteAsync(bytes, cancellationToken); await stream.FlushAsync(cancellationToken);
+        return queryValues;
+    }
+
+    async Task<List<WatchRecord>> ReadPlexAsync()
+    {
+        var url = Value(plexUrl).TrimEnd('/');
+        if (!Uri.TryCreate(url, UriKind.Absolute, out _)) throw new InvalidOperationException("Enter a valid Plex server URL.");
+        if (Value(plexToken).Length == 0) throw new InvalidOperationException("Enter your Plex token.");
+        var all = new List<WatchRecord>();
+        const int pageSize = 100;
+        for (var offset = 0; ;)
+        {
+            var query = $"?sort=viewedAt%3Aasc&X-Plex-Container-Start={offset}&X-Plex-Container-Size={pageSize}";
+            if (Value(plexAccount).Length > 0) query += "&accountID=" + Uri.EscapeDataString(Value(plexAccount));
+            using var request = new HttpRequestMessage(HttpMethod.Get, url + "/status/sessions/history/all" + query);
+            request.Headers.TryAddWithoutValidation("X-Plex-Token", Value(plexToken));
+            request.Headers.TryAddWithoutValidation("X-Plex-Client-Identifier", "plex-watch-sync-gui");
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            using var response = await http.SendAsync(request);
+            response.EnsureSuccessStatusCode();
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            var container = document.RootElement.GetProperty("MediaContainer");
+            var records = container.TryGetProperty("Metadata", out var metadata) && metadata.ValueKind == JsonValueKind.Array
+                ? metadata.EnumerateArray().ToList() : new List<JsonElement>();
+            var total = container.TryGetProperty("totalSize", out var size) ? size.GetInt32() : records.Count;
+            foreach (var item in records)
+            {
+                string Get(string name) => item.TryGetProperty(name, out var p) ? p.ToString() : "";
+                var guids = new List<string>();
+                if (item.TryGetProperty("Guid", out var guidArray) && guidArray.ValueKind == JsonValueKind.Array)
+                    foreach (var entry in guidArray.EnumerateArray())
+                        if (entry.TryGetProperty("id", out var id)) guids.Add(id.GetString() ?? "");
+                if (Get("guid") is { Length: > 0 } primary) guids.Add(primary);
+                var historyKey = Get("historyKey");
+                if (historyKey.Length == 0) historyKey = Get("ratingKey") + ":" + Get("viewedAt");
+                long.TryParse(Get("viewedAt"), out var viewed);
+                int? AsNullableInt(string name) => int.TryParse(Get(name), out var value) ? value : null;
+                all.Add(new WatchRecord { Key = historyKey, RatingKey = Get("ratingKey"), Type = Get("type"), Title = Get("title"), ViewedAt = viewed,
+                    Guid = Get("guid"), Guids = guids, GrandparentGuid = Get("grandparentGuid"),
+                    GrandparentRatingKey = Get("grandparentRatingKey"), GrandparentTitle = Get("grandparentTitle"),
+                    Season = AsNullableInt("parentIndex"), Episode = AsNullableInt("index") });
+            }
+            offset += records.Count;
+            if (records.Count == 0 || offset >= total) break;
+        }
+        await EnrichHistoryAsync(all);
+        return all;
+    }
+
+    async Task EnrichHistoryAsync(List<WatchRecord> records)
+    {
+        using var throttle = new SemaphoreSlim(8);
+        var cache = new ConcurrentDictionary<string, Lazy<Task<PlexMetadata?>>>(StringComparer.Ordinal);
+        Task<PlexMetadata?> GetMetadata(string ratingKey) => cache.GetOrAdd(ratingKey,
+            key => new Lazy<Task<PlexMetadata?>>(() => FetchMetadataAsync(key))).Value;
+
+        await Task.WhenAll(records.Select(async record =>
+        {
+            if (string.IsNullOrWhiteSpace(record.RatingKey)) return;
+            await throttle.WaitAsync();
+            try
+            {
+                var metadata = await GetMetadata(record.RatingKey);
+                if (metadata == null) return;
+                record.Guid ??= metadata.Guid;
+                record.Guids = record.Guids.Concat(metadata.Guids).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                record.GrandparentGuid ??= metadata.GrandparentGuid;
+                record.GrandparentRatingKey ??= metadata.GrandparentRatingKey;
+                record.GrandparentTitle ??= metadata.GrandparentTitle;
+                record.Season ??= metadata.Season; record.Episode ??= metadata.Episode;
+                if (record.Type == "episode" && !string.IsNullOrWhiteSpace(record.GrandparentRatingKey))
+                {
+                    var show = await GetMetadata(record.GrandparentRatingKey!);
+                    if (show != null)
+                    {
+                        record.GrandparentGuid ??= show.Guid;
+                        record.GrandparentGuids = record.GrandparentGuids.Concat(show.Guids).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                    }
+                }
+            }
+            finally { throttle.Release(); }
+        }));
+    }
+
+    async Task<PlexMetadata?> FetchMetadataAsync(string ratingKey)
+    {
+        var url = Value(plexUrl).TrimEnd('/');
+        using var request = new HttpRequestMessage(HttpMethod.Get,
+            $"{url}/library/metadata/{Uri.EscapeDataString(ratingKey)}?includeGuids=1");
+        request.Headers.TryAddWithoutValidation("X-Plex-Token", Value(plexToken));
+        request.Headers.TryAddWithoutValidation("X-Plex-Client-Identifier", "plex-watch-sync-gui");
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        using var response = await http.SendAsync(request);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
+        response.EnsureSuccessStatusCode();
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        if (!document.RootElement.TryGetProperty("MediaContainer", out var container) ||
+            !container.TryGetProperty("Metadata", out var metadataArray) || metadataArray.ValueKind != JsonValueKind.Array || metadataArray.GetArrayLength() == 0)
+            return null;
+        var item = metadataArray[0];
+        string? Get(string name) => item.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.Null ? value.ToString() : null;
+        int? GetInt(string name) => int.TryParse(Get(name), out var value) ? value : null;
+        var guids = new List<string>();
+        if (item.TryGetProperty("Guid", out var guidArray) && guidArray.ValueKind == JsonValueKind.Array)
+            foreach (var entry in guidArray.EnumerateArray())
+                if (entry.TryGetProperty("id", out var id)) guids.Add(id.GetString() ?? "");
+        return new PlexMetadata { Guid = Get("guid"), Guids = guids, GrandparentGuid = Get("grandparentGuid"),
+            GrandparentRatingKey = Get("grandparentRatingKey"), GrandparentTitle = Get("grandparentTitle"),
+            Season = GetInt("parentIndex"), Episode = GetInt("index") };
+    }
+
+    async Task PreviewAsync()
+    {
+        SetPreviewReady(false); preview.Items.Clear(); plan.Clear(); Busy(true, "Reading Plex history…");
+        try
+        {
+            state = LoadState();
+            var all = await ReadPlexAsync();
+            var traktConfigured = Value(traktClient).Length > 0 && Value(traktToken).Length > 0;
+            var letterboxdConfigured = Value(letterboxdToken).Length > 0;
+            var alreadyTrakt = 0; var alreadyLetterboxd = 0; var skippedTrakt = 0; var skippedLetterboxd = 0; var unmatched = 0;
+            foreach (var item in all)
+            {
+                var matchable = false;
+                if (item.Type == "movie")
+                {
+                    var id = item.Ids.GetValueOrDefault("tmdb") ?? item.Ids.GetValueOrDefault("imdb");
+                    if (id != null)
+                    {
+                        matchable = true;
+                        if (state.letterboxd_synced.Contains(item.Key)) alreadyLetterboxd++;
+                        else if (letterboxdConfigured) AddPreview("Letterboxd", item.Detail, item.DateText, id, item);
+                        else skippedLetterboxd++;
+                    }
+                }
+                var traktId = item.Type == "episode"
+                    ? item.ShowIds.GetValueOrDefault("tmdb") ?? item.ShowIds.GetValueOrDefault("imdb") ?? item.ShowIds.GetValueOrDefault("tvdb")
+                    : item.Type == "movie" ? item.Ids.GetValueOrDefault("tmdb") ?? item.Ids.GetValueOrDefault("imdb") : null;
+                var completeEpisode = item.Type != "episode" || (item.Season.HasValue && item.Episode.HasValue);
+                if (traktId != null && completeEpisode && (item.Type == "movie" || item.Type == "episode"))
+                {
+                    matchable = true;
+                    if (state.trakt_synced.Contains(item.Key)) alreadyTrakt++;
+                    else if (traktConfigured) AddPreview("Trakt", item.Detail, item.DateText, traktId, item);
+                    else skippedTrakt++;
+                }
+                if (!matchable) unmatched++;
+            }
+            var skippedNote = string.Join("; ", new[] {
+                skippedTrakt > 0 ? $"Trakt skipped for {skippedTrakt} items (client ID and access token not both set)" : null,
+                skippedLetterboxd > 0 ? $"Letterboxd skipped for {skippedLetterboxd} films (no access token)" : null
+            }.Where(note => note != null));
+            if (plan.Count == 0) status.Text = $"Plex history: {all.Count} records. Already synced — Trakt: {alreadyTrakt}, Letterboxd: {alreadyLetterboxd}; unmatched: {unmatched}. {skippedNote}. No updates for configured services.";
+            else { status.Text = $"Preview ready: {plan.Count} destination updates from {all.Count} Plex history records." + (skippedNote.Length > 0 ? " " + skippedNote + "." : ""); SetPreviewReady(true); }
+        }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Could not preview", MessageBoxButtons.OK, MessageBoxIcon.Error); status.Text = "Preview failed."; }
+        finally { previewButton.Enabled = true; UseWaitCursor = false; }
+    }
+
+    void AddPreview(string destination, string title, string date, string id, WatchRecord record)
+    {
+        var row = new ListViewItem(destination); row.SubItems.Add(title); row.SubItems.Add(date); row.SubItems.Add(id);
+        row.Tag = record; row.BackColor = destination == "Letterboxd" ? Color.FromArgb(255, 249, 229) : Color.FromArgb(235, 246, 255);
+        preview.Items.Add(row); plan.Add(record);
+    }
+
+    async Task ApplyAsync()
+    {
+        if (plan.Count == 0) return;
+        var needsTrakt = preview.Items.Cast<ListViewItem>().Any(row => row.Text == "Trakt");
+        var needsLetterboxd = preview.Items.Cast<ListViewItem>().Any(row => row.Text == "Letterboxd");
+        var missing = new List<string>();
+        if (needsTrakt && Value(traktClient).Length == 0) missing.Add("Trakt client ID");
+        if (needsTrakt && Value(traktToken).Length == 0) missing.Add("Trakt access token (use Connect Trakt)");
+        if (needsLetterboxd && Value(letterboxdToken).Length == 0) missing.Add("Letterboxd access token");
+        if (missing.Count > 0)
+        { MessageBox.Show(this, "Before applying this preview, add the following in Settings:\n\n• " + string.Join("\n• ", missing), "Missing service details", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+        var uniqueKeys = plan.Select(p => p.Key).Distinct().Count();
+        if (MessageBox.Show(this, $"Apply the {plan.Count} updates shown in the preview ({uniqueKeys} Plex plays)?", "Confirm sync", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        Busy(true, "Applying previewed changes…");
+        try
+        {
+            state = LoadState();
+            // De-duplicate records separately for each destination, preserving every distinct watch event.
+            var traktRecords = (needsTrakt ? plan : new List<WatchRecord>()).Where(r => !state.trakt_synced.Contains(r.Key) && TraktIds(r).Count > 0)
+                .GroupBy(r => r.Key).Select(g => g.First()).ToList();
+            if (traktRecords.Count > 0)
+            {
+                var body = new Dictionary<string, List<object>>();
+                var movies = new List<object>(); var episodes = new List<object>();
+                foreach (var r in traktRecords)
+                {
+                    var ids = TraktIds(r);
+                    var entry = new Dictionary<string, object> { ["watched_at"] = DateTimeOffset.FromUnixTimeSeconds(r.ViewedAt).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"), ["ids"] = ids };
+                    if (r.Type == "movie") movies.Add(entry);
+                    else if (r.Season.HasValue && r.Episode.HasValue) { entry["season"] = r.Season.Value; entry["number"] = r.Episode.Value; episodes.Add(entry); }
+                }
+                if (movies.Count > 0) body["movies"] = movies;
+                if (episodes.Count > 0) body["episodes"] = episodes;
+                using var request = new HttpRequestMessage(HttpMethod.Post, TraktApi + "/sync/history") { Content = JsonContent.Create(body) };
+                request.Headers.TryAddWithoutValidation("trakt-api-version", "2");
+                request.Headers.TryAddWithoutValidation("trakt-api-key", Value(traktClient));
+                request.Headers.UserAgent.ParseAdd("PlexWatchSync/1.0");
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Value(traktToken));
+                using var response = await http.SendAsync(request); response.EnsureSuccessStatusCode();
+                foreach (var r in traktRecords) state.trakt_synced.Add(r.Key);
+                SaveState();
+            }
+            var letterboxdRecords = (needsLetterboxd ? plan : new List<WatchRecord>()).Where(r => r.Type == "movie" && !state.letterboxd_synced.Contains(r.Key))
+                .GroupBy(r => r.Key).Select(g => g.First()).ToList();
+            foreach (var r in letterboxdRecords)
+            {
+                var ids = r.Ids;
+                var id = ids.TryGetValue("tmdb", out var tmdb) ? "tmdb:" + tmdb : "imdb:" + ids["imdb"];
+                var pathId = Uri.EscapeDataString(id).Replace("%3A", ":", StringComparison.OrdinalIgnoreCase);
+                using var request = new HttpRequestMessage(HttpMethod.Patch, $"{LetterboxdApi}/film/{pathId}/me")
+                { Content = JsonContent.Create(new { watched = true }) };
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Value(letterboxdToken));
+                using var response = await http.SendAsync(request); response.EnsureSuccessStatusCode();
+                state.letterboxd_synced.Add(r.Key); SaveState();
+            }
+            SetPreviewReady(false);
+            status.Text = $"Applied {traktRecords.Count} Trakt records and {letterboxdRecords.Count} Letterboxd film updates.";
+            MessageBox.Show(this, status.Text, "Sync complete", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            await PreviewAsync();
+        }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Sync failed", MessageBoxButtons.OK, MessageBoxIcon.Error); status.Text = "Sync stopped. Successfully completed items are saved in the state file."; }
+        finally { previewButton.Enabled = true; UseWaitCursor = false; if (plan.Count == 0) SetPreviewReady(false); }
+    }
+
+    static Dictionary<string, string> TraktIds(WatchRecord r)
+    {
+        var ids = r.Type == "episode" ? r.ShowIds : r.Ids;
+        return ids.Where(p => p.Key is "tmdb" or "imdb" or "tvdb").ToDictionary(p => p.Key, p => p.Value);
+    }
+}
