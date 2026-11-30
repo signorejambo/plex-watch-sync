@@ -4,7 +4,7 @@ Launch `PlexWatchSync.exe` to open version **1.0.1** of the desktop app. Keep th
 
 Use the gear button to open connection settings. **Save & test connections** tests Plex, Trakt, and Letterboxd access; each service shows red on failure and green on success. The **Help** button has service-specific credential instructions. Preview changes, review them, then apply the changes shown. A confirmation appears before updates are sent.
 
-Films are marked watched in Letterboxd and sent to Trakt. Watched TV episodes are sent to Trakt because Letterboxd does not track TV shows.
+Films can be sent to Trakt and Letterboxd; TV episodes can be sent to Trakt. Trakt requires a client ID and access token. Letterboxd requires an access token. If a destination is missing its credentials, it is skipped and the preview reports the skipped items.
 
 ## Requirements
 
@@ -39,5 +39,6 @@ The app saves credentials encrypted with Windows Data Protection for the current
 ## Privacy and files
 
 Credentials are encrypted for the current Windows user. Do not share tokens or screenshots containing tokens. `plex_watch_sync.py` is the earlier command-line version.
+
 
 
