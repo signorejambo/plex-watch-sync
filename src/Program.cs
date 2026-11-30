@@ -139,6 +139,7 @@ internal sealed class MainForm : Form
     readonly Label letterboxdResult = new() { Text = "Not checked", AutoSize = true };
     readonly ListView preview = new();
     readonly Label status = new();
+    readonly ToolTip statusToolTip = new() { AutoPopDelay = 20000, InitialDelay = 350, ReshowDelay = 100 };
     readonly Button previewButton = new() { Text = "Preview changes", AutoSize = true };
     readonly Button applyButton = new() { Text = "Apply previewed changes", AutoSize = true, Enabled = false };
     readonly Button saveSettingsButton = new() { Text = "Save & test connections", AutoSize = true };
@@ -160,6 +161,7 @@ internal sealed class MainForm : Form
         Text = "Plex Watch History Sync";
         Width = 1050; Height = 720; MinimumSize = new Size(820, 560);
         StartPosition = FormStartPosition.CenterScreen;
+        status.TextChanged += (_, _) => statusToolTip.SetToolTip(status, status.Text);
         LoadSavedSettings();
         BuildLayout();
         previewButton.Click += async (_, _) => await PreviewAsync();
@@ -196,7 +198,9 @@ internal sealed class MainForm : Form
 
         var bottom = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, RowCount = 1, Padding = new Padding(0, 10, 0, 0) };
         bottom.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); bottom.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); bottom.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        status.Text = "Ready. Preview does not change either account."; status.AutoSize = true; status.Anchor = AnchorStyles.Left;
+        status.Text = "Ready. Preview does not change either account.";
+        status.AutoSize = false; status.Dock = DockStyle.Fill; status.AutoEllipsis = true;
+        status.TextAlign = ContentAlignment.MiddleLeft; status.Margin = new Padding(3, 4, 8, 3);
         bottom.Controls.Add(status, 0, 0); bottom.Controls.Add(previewButton, 1, 0); bottom.Controls.Add(applyButton, 2, 0);
         root.Controls.Add(bottom, 0, 2);
     }
