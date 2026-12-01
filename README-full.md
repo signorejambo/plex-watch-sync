@@ -52,5 +52,7 @@ Credentials are encrypted for the current Windows user. Do not share tokens or s
 
 The app can propose removals when an item was previously synced by the app, Plex reported it as watched at sync time, and Plex now explicitly reports the item's view count as zero. Removal candidates appear in the preview and require the usual confirmation before any change is sent.
 
-For Trakt, the app matches the original Plex watch timestamp to the corresponding Trakt history event and removes only that event. Letterboxd only stores a watched flag; its API may refuse to clear the flag if a diary entry, rating, or review exists. On the first 1.1.0 preview, currently watched records from older app versions can be initialized for future removal tracking. Items already unwatched before that first preview are left alone because the app cannot know when they changed.
+For Trakt, the app matches the original Plex watch timestamp to the corresponding Trakt history event and removes only that event. Letterboxd only stores a watched flag; its API may refuse to clear the flag if a diary entry, rating, or review exists. On the first 1.1.0 preview, previously synced records that still appear in Plex history and are currently watched can be initialized for future removal tracking. Records already unwatched on that first preview are left alone because the app cannot know when they changed.
+
+
 
