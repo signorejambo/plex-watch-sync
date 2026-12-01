@@ -9,6 +9,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Windows.Forms;
 
 namespace PlexWatchSync;
@@ -586,9 +587,9 @@ internal sealed class MainForm : Form
             {
                 foreach (var entry in history.RootElement.EnumerateArray())
                 {
-                    if (!entry.TryGetProperty("id", out var eventId) || !entry.TryGetProperty("watched_at", out var watchedAt) ||
+                    if (!entry.TryGetProperty("id", out var eventId) || !long.TryParse(eventId.ToString(), out var numericEventId) || !entry.TryGetProperty("watched_at", out var watchedAt) ||
                         !DateTimeOffset.TryParse(watchedAt.ToString(), out var watchedTime)) continue;
-                    if (watchedTime.ToUnixTimeSeconds() == record.ViewedAt) return eventId.ToString();
+                    if (watchedTime.ToUnixTimeSeconds() == record.ViewedAt) return numericEventId.ToString(CultureInfo.InvariantCulture);
                 }
             }
             if (page >= pages || page >= 20) break;
@@ -1011,6 +1012,7 @@ internal sealed class MainForm : Form
             {
                 var eventIds = traktRemovals.Select(change => long.TryParse(change.TraktHistoryId, out var id) ? id : (long?)null)
                     .Where(id => id.HasValue).Select(id => id!.Value).Distinct().ToList();
+                if (eventIds.Count == 0) throw new InvalidOperationException("Trakt removal was not sent because the preview did not contain valid history event IDs.");
                 using var request = new HttpRequestMessage(HttpMethod.Post, TraktApi + "/sync/history/remove") { Content = JsonContent.Create(new { ids = eventIds }) };
                 request.Headers.TryAddWithoutValidation("trakt-api-version", "2");
                 request.Headers.TryAddWithoutValidation("trakt-api-key", Value(traktClient));
@@ -1092,4 +1094,5 @@ internal sealed class MainForm : Form
         return ids.TryGetValue("tmdb", out var tmdb) ? "tmdb:" + tmdb : ids.TryGetValue("imdb", out var imdb) ? "imdb:" + imdb : "";
     }
 }
+
 
