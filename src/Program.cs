@@ -36,6 +36,7 @@ internal sealed class WatchRecord
     public string? GrandparentTitle { get; set; }
     public int? Season { get; set; }
     public int? Episode { get; set; }
+    public int? ViewCount { get; set; }
     public List<string> Guids { get; set; } = new();
     public List<string> GrandparentGuids { get; set; } = new();
     public Dictionary<string, string> Ids => ParseIds(Guids.Append(Guid ?? ""));
@@ -70,12 +71,25 @@ internal sealed class PlexMetadata
     public string? GrandparentTitle { get; init; }
     public int? Season { get; init; }
     public int? Episode { get; init; }
+    public int? ViewCount { get; init; }
+}
+
+internal sealed class PreviewChange
+{
+    public string Destination { get; init; } = "";
+    public bool Remove { get; init; }
+    public WatchRecord Record { get; init; } = new();
+    public string? TraktHistoryId { get; init; }
 }
 
 internal sealed class SyncState
 {
     public HashSet<string> trakt_synced { get; set; } = new(StringComparer.Ordinal);
     public HashSet<string> letterboxd_synced { get; set; } = new(StringComparer.Ordinal);
+    public HashSet<string> trakt_removed { get; set; } = new(StringComparer.Ordinal);
+    public HashSet<string> letterboxd_removed { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, WatchRecord> trakt_records { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, WatchRecord> letterboxd_records { get; set; } = new(StringComparer.Ordinal);
 }
 
 internal sealed class LogEntry
@@ -159,7 +173,7 @@ internal sealed class MainForm : Form
     readonly RichTextBox logOutput = new() { Dock = DockStyle.Fill, ReadOnly = true, DetectUrls = false, BorderStyle = BorderStyle.FixedSingle, Font = new Font("Consolas", 9), WordWrap = false };
     readonly ComboBox logMode = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 125 };
     readonly List<LogEntry> logEntries = new();
-    List<WatchRecord> plan = new();
+    List<PreviewChange> plan = new();
     SyncState state = new();
     readonly string appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PlexWatchSync");
     string StatePath => Path.Combine(appData, "state.json");
@@ -174,7 +188,7 @@ internal sealed class MainForm : Form
         Width = 1050; Height = 720; MinimumSize = new Size(820, 560);
         StartPosition = FormStartPosition.CenterScreen;
         status.TextChanged += (_, _) => statusToolTip.SetToolTip(status, status.Text);
-        AppendLog("Application started.", "Version 1.0.3.");
+        AppendLog("Application started.", "Version 1.1.0.");
         LoadSavedSettings();
         BuildLayout();
         previewButton.Click += async (_, _) => await PreviewAsync();
@@ -492,7 +506,7 @@ internal sealed class MainForm : Form
         using var request = new HttpRequestMessage(HttpMethod.Get, TraktApi + "/users/settings");
         request.Headers.TryAddWithoutValidation("trakt-api-version", "2");
         request.Headers.TryAddWithoutValidation("trakt-api-key", Value(traktClient));
-        request.Headers.UserAgent.ParseAdd("PlexWatchSync/1.0");
+        request.Headers.UserAgent.ParseAdd("PlexWatchSync/1.1.0");
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Value(traktToken));
         using var response = await http.SendAsync(request); response.EnsureSuccessStatusCode();
@@ -505,6 +519,81 @@ internal sealed class MainForm : Form
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Value(letterboxdToken));
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         using var response = await http.SendAsync(request); response.EnsureSuccessStatusCode();
+    }
+
+    async Task<JsonDocument> TraktGetJsonAsync(string path)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, TraktApi + path);
+        request.Headers.TryAddWithoutValidation("trakt-api-version", "2");
+        request.Headers.TryAddWithoutValidation("trakt-api-key", Value(traktClient));
+        request.Headers.UserAgent.ParseAdd("PlexWatchSync/1.1.0");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Value(traktToken));
+        using var response = await http.SendAsync(request);
+        response.EnsureSuccessStatusCode();
+        return JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+    }
+
+    async Task<int?> ResolveTraktIdAsync(Dictionary<string, string> ids, string type)
+    {
+        var id = ids.GetValueOrDefault("imdb") is { Length: > 0 } imdb ? ("imdb", imdb)
+            : ids.GetValueOrDefault("tmdb") is { Length: > 0 } tmdb ? ("tmdb", tmdb)
+            : ids.GetValueOrDefault("tvdb") is { Length: > 0 } tvdb ? ("tvdb", tvdb) : ("", "");
+        if (id.Item1.Length == 0) return null;
+        using var doc = await TraktGetJsonAsync($"/search/{id.Item1}/{Uri.EscapeDataString(id.Item2)}?type={type}");
+        if (doc.RootElement.ValueKind != JsonValueKind.Array) return null;
+        var property = type == "movie" ? "movie" : "show";
+        foreach (var result in doc.RootElement.EnumerateArray())
+        {
+            if (result.TryGetProperty(property, out var media) && media.TryGetProperty("ids", out var mediaIds) &&
+                mediaIds.TryGetProperty("trakt", out var traktId) && int.TryParse(traktId.ToString(), out var value)) return value;
+        }
+        return null;
+    }
+
+    async Task<string?> FindTraktHistoryEventIdAsync(WatchRecord record)
+    {
+        string type;
+        int? traktItemId;
+        if (record.Type == "movie")
+        {
+            type = "movies";
+            traktItemId = await ResolveTraktIdAsync(record.Ids, "movie");
+        }
+        else if (record.Type == "episode" && record.Season.HasValue && record.Episode.HasValue)
+        {
+            var showId = await ResolveTraktIdAsync(record.ShowIds, "show");
+            if (!showId.HasValue) return null;
+            using var episodeDoc = await TraktGetJsonAsync($"/shows/{showId.Value}/seasons/{record.Season.Value}/episodes/{record.Episode.Value}");
+            if (!episodeDoc.RootElement.TryGetProperty("ids", out var episodeIds) || !episodeIds.TryGetProperty("trakt", out var episodeTraktId) ||
+                !int.TryParse(episodeTraktId.ToString(), out var episodeValue)) return null;
+            type = "episodes"; traktItemId = episodeValue;
+        }
+        else return null;
+        if (!traktItemId.HasValue) return null;
+
+        for (var page = 1; page <= 20; page++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"{TraktApi}/sync/history/{type}/{traktItemId.Value}?page={page}&limit=100");
+            request.Headers.TryAddWithoutValidation("trakt-api-version", "2");
+            request.Headers.TryAddWithoutValidation("trakt-api-key", Value(traktClient));
+            request.Headers.UserAgent.ParseAdd("PlexWatchSync/1.1.0");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Value(traktToken));
+            using var response = await http.SendAsync(request);
+            response.EnsureSuccessStatusCode();
+            var pages = response.Headers.TryGetValues("X-Pagination-Page-Count", out var pageValues) && int.TryParse(pageValues.FirstOrDefault(), out var pageCount) ? pageCount : page;
+            using var history = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            if (history.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var entry in history.RootElement.EnumerateArray())
+                {
+                    if (!entry.TryGetProperty("id", out var eventId) || !entry.TryGetProperty("watched_at", out var watchedAt) ||
+                        !DateTimeOffset.TryParse(watchedAt.ToString(), out var watchedTime)) continue;
+                    if (watchedTime.ToUnixTimeSeconds() == record.ViewedAt) return eventId.ToString();
+                }
+            }
+            if (page >= pages || page >= 20) break;
+        }
+        return null;
     }
 
     async Task ConnectTraktPkceAsync()
@@ -544,7 +633,7 @@ internal sealed class MainForm : Form
 
             var body = new { code, client_id = Value(traktClient), redirect_uri = redirect, grant_type = "authorization_code", code_verifier = verifier };
             using var tokenRequest = new HttpRequestMessage(HttpMethod.Post, "https://auth.trakt.tv/oauth/token") { Content = JsonContent.Create(body) };
-            tokenRequest.Headers.UserAgent.ParseAdd("PlexWatchSync/1.0");
+            tokenRequest.Headers.UserAgent.ParseAdd("PlexWatchSync/1.1.0");
             tokenRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             using var response = await http.SendAsync(tokenRequest);
             var responseText = await response.Content.ReadAsStringAsync();
@@ -682,6 +771,7 @@ internal sealed class MainForm : Form
                 record.GrandparentRatingKey ??= metadata.GrandparentRatingKey;
                 record.GrandparentTitle ??= metadata.GrandparentTitle;
                 record.Season ??= metadata.Season; record.Episode ??= metadata.Episode;
+                record.ViewCount ??= metadata.ViewCount;
                 if (record.Type == "episode" && !string.IsNullOrWhiteSpace(record.GrandparentRatingKey))
                 {
                     var show = await GetMetadata(record.GrandparentRatingKey!);
@@ -720,7 +810,7 @@ internal sealed class MainForm : Form
                 if (entry.TryGetProperty("id", out var id)) guids.Add(id.GetString() ?? "");
         return new PlexMetadata { Guid = Get("guid"), Guids = guids, GrandparentGuid = Get("grandparentGuid"),
             GrandparentRatingKey = Get("grandparentRatingKey"), GrandparentTitle = Get("grandparentTitle"),
-            Season = GetInt("parentIndex"), Episode = GetInt("index") };
+            Season = GetInt("parentIndex"), Episode = GetInt("index"), ViewCount = GetInt("viewCount") };
     }
 
     async Task PreviewAsync()
@@ -731,6 +821,13 @@ internal sealed class MainForm : Form
             state = LoadState();
             var all = await ReadPlexAsync();
             AppendLog("Plex history loaded.", $"Records: {all.Count}; films: {all.Count(r => r.Type == "movie")}; episodes: {all.Count(r => r.Type == "episode")}.");
+            var migrated = false;
+            foreach (var record in all.Where(r => r.ViewCount > 0))
+            {
+                if (state.trakt_synced.Contains(record.Key) && !state.trakt_records.ContainsKey(record.Key)) { state.trakt_records[record.Key] = record; migrated = true; }
+                if (state.letterboxd_synced.Contains(record.Key) && !state.letterboxd_records.ContainsKey(record.Key)) { state.letterboxd_records[record.Key] = record; migrated = true; }
+            }
+            if (migrated) { SaveState(); AppendLog("Removal tracking initialized for currently watched synced items.", "Previously synced records that Plex already reports as unwatched cannot be safely backfilled, so they are left untouched."); }
             var traktConfigured = Value(traktClient).Length > 0 && Value(traktToken).Length > 0;
             var letterboxdConfigured = Value(letterboxdToken).Length > 0;
             var alreadyTrakt = 0; var alreadyLetterboxd = 0; var skippedTrakt = 0; var skippedLetterboxd = 0; var unmatched = 0;
@@ -743,7 +840,11 @@ internal sealed class MainForm : Form
                     if (id != null)
                     {
                         matchable = true;
-                        if (state.letterboxd_synced.Contains(item.Key)) alreadyLetterboxd++;
+                        if (state.letterboxd_synced.Contains(item.Key))
+                        {
+                            if (!state.letterboxd_records.ContainsKey(item.Key) || item.ViewCount != 0) alreadyLetterboxd++;
+                        }
+                        else if (state.letterboxd_removed.Contains(item.Key) && item.ViewCount.GetValueOrDefault() <= 0) { }
                         else if (letterboxdConfigured) AddPreview("Letterboxd", item.Detail, item.DateText, id, item);
                         else skippedLetterboxd++;
                     }
@@ -755,51 +856,131 @@ internal sealed class MainForm : Form
                 if (traktId != null && completeEpisode && (item.Type == "movie" || item.Type == "episode"))
                 {
                     matchable = true;
-                    if (state.trakt_synced.Contains(item.Key)) alreadyTrakt++;
+                    if (state.trakt_synced.Contains(item.Key))
+                    {
+                        if (!state.trakt_records.ContainsKey(item.Key) || item.ViewCount != 0) alreadyTrakt++;
+                    }
+                    else if (state.trakt_removed.Contains(item.Key) && item.ViewCount.GetValueOrDefault() <= 0) { }
                     else if (traktConfigured) AddPreview("Trakt", item.Detail, item.DateText, traktId, item);
                     else skippedTrakt++;
                 }
                 if (!matchable) unmatched++;
             }
+            var removals = await AddUnwatchedPreviewAsync(all, traktConfigured, letterboxdConfigured);
             var skippedNote = string.Join("; ", new[] {
                 skippedTrakt > 0 ? $"Trakt skipped for {skippedTrakt} items (client ID and access token not both set)" : null,
                 skippedLetterboxd > 0 ? $"Letterboxd skipped for {skippedLetterboxd} films (no access token)" : null
             }.Where(note => note != null));
             if (plan.Count == 0) status.Text = $"Plex history: {all.Count} records. Already synced — Trakt: {alreadyTrakt}, Letterboxd: {alreadyLetterboxd}; unmatched: {unmatched}. {skippedNote}. No updates for configured services.";
             else { status.Text = $"Preview ready: {plan.Count} destination updates from {all.Count} Plex history records." + (skippedNote.Length > 0 ? " " + skippedNote + "." : ""); SetPreviewReady(true); }
-            AppendLog(plan.Count == 0 ? "Preview finished with no updates." : "Preview is ready.", $"Destination updates: {plan.Count}; already synced in Trakt: {alreadyTrakt}; already synced in Letterboxd: {alreadyLetterboxd}; unmatched: {unmatched}; {skippedNote}");
+            AppendLog(plan.Count == 0 ? "Preview finished with no updates." : "Preview is ready.", $"Destination updates: {plan.Count}; removals: {removals}; already synced in Trakt: {alreadyTrakt}; already synced in Letterboxd: {alreadyLetterboxd}; unmatched: {unmatched}; {skippedNote}");
         }
         catch (Exception ex) { AppendLog("Plex history preview failed.", FriendlyError(ex), "ERROR"); MessageBox.Show(this, ex.Message, "Could not preview", MessageBoxButtons.OK, MessageBoxIcon.Error); status.Text = "Preview failed."; }
         finally { previewButton.Enabled = true; UseWaitCursor = false; }
     }
 
-    void AddPreview(string destination, string title, string date, string id, WatchRecord record)
+    void AddPreview(string destination, string title, string date, string id, WatchRecord record, bool remove = false, string? traktHistoryId = null)
     {
-        var row = new ListViewItem(destination); row.SubItems.Add(title); row.SubItems.Add(date); row.SubItems.Add(id);
+        var row = new ListViewItem(remove ? $"Remove from {destination}" : destination);
+        row.SubItems.Add(remove ? "Remove watched status: " + title : title);
+        row.SubItems.Add(remove ? "Unwatched in Plex" : date); row.SubItems.Add(id);
         row.Tag = record; row.BackColor = destination == "Letterboxd" ? Color.FromArgb(255, 249, 229) : Color.FromArgb(235, 246, 255);
-        preview.Items.Add(row); plan.Add(record);
+        if (remove) row.BackColor = Color.FromArgb(255, 232, 232);
+        preview.Items.Add(row); plan.Add(new PreviewChange { Destination = destination, Remove = remove, Record = record, TraktHistoryId = traktHistoryId });
+    }
+
+    async Task<int> AddUnwatchedPreviewAsync(List<WatchRecord> currentHistory, bool traktConfigured, bool letterboxdConfigured)
+    {
+        var currentByKey = currentHistory.GroupBy(r => r.Key, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+        var currentCounts = currentHistory.Where(r => !string.IsNullOrWhiteSpace(r.RatingKey) && r.ViewCount.HasValue)
+            .GroupBy(r => r.RatingKey, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First().ViewCount, StringComparer.Ordinal);
+        var tracked = new List<(string Destination, WatchRecord Snapshot)>();
+        if (traktConfigured)
+            tracked.AddRange(state.trakt_records.Where(pair => state.trakt_synced.Contains(pair.Key) && !state.trakt_removed.Contains(pair.Key) && pair.Value.ViewCount > 0)
+                .Select(pair => ("Trakt", pair.Value)));
+        if (letterboxdConfigured)
+            tracked.AddRange(state.letterboxd_records.Where(pair => state.letterboxd_synced.Contains(pair.Key) && !state.letterboxd_removed.Contains(pair.Key) && pair.Value.ViewCount > 0 && pair.Value.Type == "movie")
+                .Select(pair => ("Letterboxd", pair.Value)));
+
+        var needFetch = tracked.Select(pair => pair.Snapshot.RatingKey).Where(key => !string.IsNullOrWhiteSpace(key) && !currentCounts.ContainsKey(key))
+            .Distinct(StringComparer.Ordinal).ToList();
+        var fetched = new ConcurrentDictionary<string, PlexMetadata?>(StringComparer.Ordinal);
+        using (var throttle = new SemaphoreSlim(8))
+        {
+            await Task.WhenAll(needFetch.Select(async key =>
+            {
+                await throttle.WaitAsync();
+                try { fetched[key] = await FetchMetadataAsync(key); }
+                finally { throttle.Release(); }
+            }));
+        }
+
+        int? CurrentCount(WatchRecord snapshot)
+        {
+            if (currentByKey.TryGetValue(snapshot.Key, out var current) && current.ViewCount.HasValue) return current.ViewCount;
+            if (!string.IsNullOrWhiteSpace(snapshot.RatingKey) && currentCounts.TryGetValue(snapshot.RatingKey, out var count)) return count;
+            return !string.IsNullOrWhiteSpace(snapshot.RatingKey) && fetched.TryGetValue(snapshot.RatingKey, out var metadata) ? metadata?.ViewCount : null;
+        }
+
+        var removals = tracked.Where(pair => CurrentCount(pair.Snapshot) == 0)
+            .GroupBy(pair => pair.Destination == "Trakt"
+                ? "Trakt|" + pair.Snapshot.Key
+                : "Letterboxd|" + (pair.Snapshot.RatingKey.Length > 0 ? pair.Snapshot.RatingKey : pair.Snapshot.Key), StringComparer.Ordinal)
+            .Select(group => group.First()).ToList();
+        var added = 0;
+        foreach (var pair in removals)
+        {
+            var record = currentByKey.GetValueOrDefault(pair.Snapshot.Key) ?? pair.Snapshot;
+            var matchId = pair.Destination == "Letterboxd"
+                ? record.Ids.GetValueOrDefault("tmdb") ?? record.Ids.GetValueOrDefault("imdb")
+                : record.Type == "episode"
+                    ? record.ShowIds.GetValueOrDefault("tmdb") ?? record.ShowIds.GetValueOrDefault("imdb") ?? record.ShowIds.GetValueOrDefault("tvdb")
+                    : record.Ids.GetValueOrDefault("tmdb") ?? record.Ids.GetValueOrDefault("imdb");
+            var valid = matchId != null && (pair.Destination != "Trakt" || (record.Type != "episode" || (record.Season.HasValue && record.Episode.HasValue)));
+            if (!valid) continue;
+            string? historyId = null;
+            if (pair.Destination == "Trakt")
+            {
+                try { historyId = await FindTraktHistoryEventIdAsync(record); }
+                catch (Exception ex) { AppendLog("Could not check a Trakt history item for removal.", FriendlyError(ex), "WARN"); }
+                if (historyId == null)
+                {
+                    AppendLog("No matching Trakt history play was found for a removal candidate.", $"Plex event timestamp: {record.DateText}; this item was not added to the removal preview.", "WARN");
+                    continue;
+                }
+            }
+            AddPreview(pair.Destination, record.Detail, record.DateText,
+                historyId == null ? matchId! : "Trakt event " + historyId, record, remove: true, traktHistoryId: historyId);
+            added++;
+        }
+        return added;
     }
 
     async Task ApplyAsync()
     {
         if (plan.Count == 0) return;
-        var needsTrakt = preview.Items.Cast<ListViewItem>().Any(row => row.Text == "Trakt");
-        var needsLetterboxd = preview.Items.Cast<ListViewItem>().Any(row => row.Text == "Letterboxd");
+        var needsTrakt = plan.Any(change => change.Destination == "Trakt");
+        var needsLetterboxd = plan.Any(change => change.Destination == "Letterboxd");
         var missing = new List<string>();
         if (needsTrakt && Value(traktClient).Length == 0) missing.Add("Trakt client ID");
         if (needsTrakt && Value(traktToken).Length == 0) missing.Add("Trakt access token (use Connect Trakt)");
         if (needsLetterboxd && Value(letterboxdToken).Length == 0) missing.Add("Letterboxd access token");
         if (missing.Count > 0)
         { MessageBox.Show(this, "Before applying this preview, add the following in Settings:\n\n• " + string.Join("\n• ", missing), "Missing service details", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
-        var uniqueKeys = plan.Select(p => p.Key).Distinct().Count();
-        if (MessageBox.Show(this, $"Apply the {plan.Count} updates shown in the preview ({uniqueKeys} Plex plays)?", "Confirm sync", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        var uniqueKeys = plan.Select(change => change.Record.Key).Distinct().Count();
+        var traktRemovals = plan.Where(change => change.Destination == "Trakt" && change.Remove).ToList();
+        var letterboxdRemovals = plan.Where(change => change.Destination == "Letterboxd" && change.Remove).ToList();
+        var confirm = $"Apply the {plan.Count} changes shown in the preview ({uniqueKeys} Plex history entries)?";
+        if (traktRemovals.Count > 0) confirm += "\n\nTrakt removals delete only the matching watch-history plays.";
+        if (letterboxdRemovals.Count > 0) confirm += "\n\nLetterboxd removals clear the film's watched flag. Letterboxd may reject this if a diary entry, rating, or review exists.";
+        if (MessageBox.Show(this, confirm, "Confirm sync", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
         AppendLog("Applying the reviewed preview.", $"Destination rows: {plan.Count}; Trakt selected: {needsTrakt}; Letterboxd selected: {needsLetterboxd}.");
         Busy(true, "Applying previewed changes…");
         try
         {
             state = LoadState();
-            // De-duplicate records separately for each destination, preserving every distinct watch event.
-            var traktRecords = (needsTrakt ? plan : new List<WatchRecord>()).Where(r => !state.trakt_synced.Contains(r.Key) && TraktIds(r).Count > 0)
+            var traktRecords = plan.Where(change => change.Destination == "Trakt" && !change.Remove)
+                .Select(change => change.Record).Where(r => !state.trakt_synced.Contains(r.Key) && TraktIds(r).Count > 0)
                 .GroupBy(r => r.Key).Select(g => g.First()).ToList();
             if (traktRecords.Count > 0)
             {
@@ -817,13 +998,34 @@ internal sealed class MainForm : Form
                 using var request = new HttpRequestMessage(HttpMethod.Post, TraktApi + "/sync/history") { Content = JsonContent.Create(body) };
                 request.Headers.TryAddWithoutValidation("trakt-api-version", "2");
                 request.Headers.TryAddWithoutValidation("trakt-api-key", Value(traktClient));
-                request.Headers.UserAgent.ParseAdd("PlexWatchSync/1.0");
+                request.Headers.UserAgent.ParseAdd("PlexWatchSync/1.1.0");
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Value(traktToken));
                 using var response = await http.SendAsync(request); response.EnsureSuccessStatusCode();
-                foreach (var r in traktRecords) state.trakt_synced.Add(r.Key);
+                foreach (var r in traktRecords)
+                {
+                    state.trakt_synced.Add(r.Key); state.trakt_removed.Remove(r.Key); state.trakt_records[r.Key] = r;
+                }
                 SaveState();
             }
-            var letterboxdRecords = (needsLetterboxd ? plan : new List<WatchRecord>()).Where(r => r.Type == "movie" && !state.letterboxd_synced.Contains(r.Key))
+            if (traktRemovals.Count > 0)
+            {
+                var eventIds = traktRemovals.Select(change => long.TryParse(change.TraktHistoryId, out var id) ? id : (long?)null)
+                    .Where(id => id.HasValue).Select(id => id!.Value).Distinct().ToList();
+                using var request = new HttpRequestMessage(HttpMethod.Post, TraktApi + "/sync/history/remove") { Content = JsonContent.Create(new { ids = eventIds }) };
+                request.Headers.TryAddWithoutValidation("trakt-api-version", "2");
+                request.Headers.TryAddWithoutValidation("trakt-api-key", Value(traktClient));
+                request.Headers.UserAgent.ParseAdd("PlexWatchSync/1.1.0");
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Value(traktToken));
+                using var response = await http.SendAsync(request); response.EnsureSuccessStatusCode();
+                foreach (var change in traktRemovals)
+                {
+                    state.trakt_synced.Remove(change.Record.Key);
+                    state.trakt_removed.Add(change.Record.Key);
+                }
+                SaveState();
+            }
+            var letterboxdRecords = plan.Where(change => change.Destination == "Letterboxd" && !change.Remove)
+                .Select(change => change.Record).Where(r => r.Type == "movie" && !state.letterboxd_synced.Contains(r.Key))
                 .GroupBy(r => r.Key).Select(g => g.First()).ToList();
             foreach (var r in letterboxdRecords)
             {
@@ -834,10 +1036,42 @@ internal sealed class MainForm : Form
                 { Content = JsonContent.Create(new { watched = true }) };
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Value(letterboxdToken));
                 using var response = await http.SendAsync(request); response.EnsureSuccessStatusCode();
-                state.letterboxd_synced.Add(r.Key); SaveState();
+                state.letterboxd_synced.Add(r.Key); state.letterboxd_removed.Remove(r.Key); state.letterboxd_records[r.Key] = r; SaveState();
+            }
+            var letterboxdRemovedCount = 0;
+            foreach (var group in letterboxdRemovals.GroupBy(change => LetterboxdFilmId(change.Record), StringComparer.Ordinal))
+            {
+                var record = group.First().Record;
+                var id = group.Key;
+                var pathId = Uri.EscapeDataString(id).Replace("%3A", ":", StringComparison.OrdinalIgnoreCase);
+                using var request = new HttpRequestMessage(HttpMethod.Patch, $"{LetterboxdApi}/film/{pathId}/me")
+                { Content = JsonContent.Create(new { watched = false }) };
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Value(letterboxdToken));
+                using var response = await http.SendAsync(request);
+                response.EnsureSuccessStatusCode();
+                var responseText = await response.Content.ReadAsStringAsync();
+                if (responseText.Length > 0)
+                {
+                    using var responseDoc = JsonDocument.Parse(responseText);
+                    if (responseDoc.RootElement.TryGetProperty("messages", out var messages) && messages.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var message in messages.EnumerateArray())
+                            if (message.TryGetProperty("code", out var code) && code.ToString().Contains("UnableToRemoveWatch", StringComparison.OrdinalIgnoreCase))
+                                throw new InvalidOperationException(message.TryGetProperty("title", out var title) ? title.ToString() : "Letterboxd could not clear the watched status. A diary entry, rating, or review may still exist.");
+                    }
+                }
+                foreach (var entry in state.letterboxd_records.Where(pair => LetterboxdFilmId(pair.Value) == id).ToList())
+                {
+                    state.letterboxd_synced.Remove(entry.Key); state.letterboxd_removed.Add(entry.Key);
+                }
+                foreach (var change in group)
+                {
+                    state.letterboxd_synced.Remove(change.Record.Key); state.letterboxd_removed.Add(change.Record.Key);
+                }
+                SaveState(); letterboxdRemovedCount++;
             }
             SetPreviewReady(false);
-            status.Text = $"Applied {traktRecords.Count} Trakt records and {letterboxdRecords.Count} Letterboxd film updates.";
+            status.Text = $"Applied {traktRecords.Count} Trakt additions, {traktRemovals.Count} Trakt removals, {letterboxdRecords.Count} Letterboxd additions, and {letterboxdRemovedCount} Letterboxd removals.";
             AppendLog("Sync completed.", status.Text);
             MessageBox.Show(this, status.Text, "Sync complete", MessageBoxButtons.OK, MessageBoxIcon.Information);
             await PreviewAsync();
@@ -851,4 +1085,11 @@ internal sealed class MainForm : Form
         var ids = r.Type == "episode" ? r.ShowIds : r.Ids;
         return ids.Where(p => p.Key is "tmdb" or "imdb" or "tvdb").ToDictionary(p => p.Key, p => p.Value);
     }
+
+    static string LetterboxdFilmId(WatchRecord record)
+    {
+        var ids = record.Ids;
+        return ids.TryGetValue("tmdb", out var tmdb) ? "tmdb:" + tmdb : ids.TryGetValue("imdb", out var imdb) ? "imdb:" + imdb : "";
+    }
 }
+
