@@ -4,3 +4,4 @@
 *.dpapi
 settings.json
 .DS_Store
+.vs/
