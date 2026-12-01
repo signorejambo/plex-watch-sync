@@ -1,6 +1,8 @@
 # Plex Watch History Sync for Windows
 
-Launch `PlexWatchSync.exe` to open version **1.0.3** of the desktop app. Keep the `.dll`, `.deps.json`, and `.runtimeconfig.json` files in the same folder as the executable. The ZIP bundle includes everything needed by the app.
+Launch `PlexWatchSync.exe` to open version **1.1.0** of the desktop app. Keep the `.dll`, `.deps.json`, and `.runtimeconfig.json` files in the same folder as the executable. The ZIP bundle includes everything needed by the app.
+
+The **Log** page shows key actions in Simple mode and more troubleshooting detail in Verbose mode. Copy the session log when reporting an issue; credentials are not logged.
 
 Use the gear button to open connection settings. **Save & test connections** tests Plex, Trakt, and Letterboxd access; each service shows red on failure and green on success. The **Help** button has service-specific credential instructions. Preview changes, review them, then apply the changes shown. A confirmation appears before updates are sent.
 
@@ -43,4 +45,12 @@ Credentials are encrypted for the current Windows user. Do not share tokens or s
 
 
 
+
+
+
+## Mirroring changes to unwatched in Plex (1.1.0)
+
+The app can propose removals when an item was previously synced by the app, Plex reported it as watched at sync time, and Plex now explicitly reports the item's view count as zero. Removal candidates appear in the preview and require the usual confirmation before any change is sent.
+
+For Trakt, the app matches the original Plex watch timestamp to the corresponding Trakt history event and removes only that event. Letterboxd only stores a watched flag; its API may refuse to clear the flag if a diary entry, rating, or review exists. On the first 1.1.0 preview, currently watched records from older app versions can be initialized for future removal tracking. Items already unwatched before that first preview are left alone because the app cannot know when they changed.
 
